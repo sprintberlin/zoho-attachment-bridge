@@ -1243,6 +1243,80 @@ def verify_books_bill_attachment(
 
 
 
+def get_books_bill(
+    dc: str,
+    access_token: str,
+    organization_id: str,
+    bill_id: str,
+) -> Dict[str, Any]:
+    """
+    Retrieve bill details including the documents[] attachment list.
+    GET /books/v3/bills/{bill_id}?organization_id={org_id}
+    """
+    bill_id = validate_zoho_id(bill_id, "bill ID")
+    url = (
+        f"{books_base_url(dc)}/bills/{bill_id}"
+        f"?organization_id={organization_id}"
+    )
+    status, body = api_request(url, access_token, method="GET")
+    return parse_zoho_response(body, status, "Get bill")
+
+
+def delete_books_bill_document(
+    dc: str,
+    access_token: str,
+    organization_id: str,
+    bill_id: str,
+    document_id: str,
+) -> Dict[str, Any]:
+    """
+    Delete one specific document attached to a bill.
+    DELETE /books/v3/bills/{bill_id}/documents/{document_id}?organization_id={org_id}
+
+    Requires an explicit document_id. Never deletes "the" attachment by bill_id
+    alone, because a bill can carry more than one document and the wrong one
+    must never be removed silently.
+    """
+    bill_id = validate_zoho_id(bill_id, "bill ID")
+    document_id = validate_zoho_id(document_id, "bill document ID")
+    url = (
+        f"{books_base_url(dc)}/bills/{bill_id}/documents/{document_id}"
+        f"?organization_id={organization_id}"
+    )
+    status, body = api_request(url, access_token, method="DELETE")
+    return parse_zoho_response(body, status, "Delete bill document")
+
+
+def verify_books_bill_document_deleted(
+    dc: str,
+    access_token: str,
+    organization_id: str,
+    bill_id: str,
+    document_id: str,
+) -> Tuple[bool, str]:
+    """
+    Re-fetch the bill and confirm document_id is no longer present in
+    documents[]. Returns (success_bool, message). Never trusts the DELETE
+    response alone; a cached or stale success must not be reported as fact.
+    """
+    try:
+        bill = get_books_bill(dc, access_token, organization_id, bill_id)
+    except Exception as exc:
+        return False, f"Verification failed: unable to re-read bill ({exc})"
+
+    bill_data = bill.get("bill", bill) if isinstance(bill, dict) else {}
+    remaining_docs = bill_data.get("documents") or []
+    still_present = any(
+        str(doc.get("document_id")) == str(document_id) for doc in remaining_docs
+    )
+    if still_present:
+        return False, (
+            f"Verification failed: document {document_id} is still listed on "
+            f"bill {bill_id} after delete"
+        )
+    return True, f"Verified: document {document_id} removed from bill {bill_id}"
+
+
 def upload_books_journal_attachment(
     dc: str,
     access_token: str,

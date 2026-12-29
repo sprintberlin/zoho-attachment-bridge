@@ -42,12 +42,14 @@ if str(SCRIPT_DIR) not in sys.path:
     sys.path.insert(0, str(SCRIPT_DIR))
 
 from bridge import (
+    download_books_bill_attachment,
     download_expense_report_pdf,
     download_workdrive_file,
     load_env,
     refresh_access_token,
     sha256_bytes,
     validate_workdrive_resource_id,
+    validate_zoho_id,
     write_file_atomic,
 )
 
@@ -62,15 +64,15 @@ def parse_args(args=None) -> argparse.Namespace:
     parser.add_argument(
         "--app",
         required=True,
-        choices=["workdrive", "expense"],
-        help="Source Zoho application (workdrive, expense)",
+        choices=["workdrive", "expense", "books"],
+        help="Source Zoho application (workdrive, expense, books)",
     )
     parser.add_argument(
         "--target",
         required=False,
         default=None,
-        choices=["report-pdf"],
-        help="Target download entity type (required for expense: report-pdf)",
+        choices=["report-pdf", "bill-attachment"],
+        help="Target download entity type (expense: report-pdf; books: bill-attachment)",
     )
     parser.add_argument(
         "--id",
@@ -155,11 +157,23 @@ def main(cli_args=None) -> int:
             file=sys.stderr,
         )
         return 1
+    if args.app == "books" and args.target != "bill-attachment":
+        print(
+            "Error: --target bill-attachment is required when --app is books.",
+            file=sys.stderr,
+        )
+        return 1
 
     # 2. Validate the resource/record ID before network activity
     if args.app == "workdrive":
         try:
             resource_id = validate_workdrive_resource_id(args.id, "WorkDrive resource ID")
+        except ValueError as exc:
+            print(f"Validation error: {exc}", file=sys.stderr)
+            return 1
+    elif args.app == "books":
+        try:
+            resource_id = validate_zoho_id(args.id, "bill ID")
         except ValueError as exc:
             print(f"Validation error: {exc}", file=sys.stderr)
             return 1
@@ -297,6 +311,53 @@ def main(cli_args=None) -> int:
             f"SUCCESS: Saved {len(pdf_bytes)} bytes to {out_path} "
             f"(mode 0600, SHA-256: {digest[:16]}...)"
         )
+        return 0
+
+    elif args.app == "books" and args.target == "bill-attachment":
+        org_id = args.organization_id or config.get("books_org_id")
+        if not org_id:
+            print(
+                "Error: Organization ID is required. "
+                "Pass --organization-id or set ZOHO_BRIDGE_BOOKS_ORG_ID.",
+                file=sys.stderr,
+            )
+            return 1
+
+        print(f"Downloading bill attachment ({resource_id}) for organization {org_id}...")
+        try:
+            data = download_books_bill_attachment(
+                dc=dc,
+                access_token=access_token,
+                organization_id=org_id,
+                bill_id=resource_id,
+            )
+        except Exception as exc:
+            print(f"Download failed: {exc}", file=sys.stderr)
+            return 1
+
+        if not data:
+            print(
+                "Download failed: the response body was empty. Re-check the "
+                "bill ID; a bill without an attachment has nothing to download.",
+                file=sys.stderr,
+            )
+            return 1
+
+        try:
+            write_download_atomic(out_path, data, overwrite=args.overwrite)
+        except FileExistsError:
+            print(
+                f"Error: Output file already exists: {out_path} (use --overwrite to replace it)",
+                file=sys.stderr,
+            )
+            return 1
+        except OSError as exc:
+            print(f"Error: Could not write output file: {exc}", file=sys.stderr)
+            return 1
+
+        digest = sha256_bytes(data)
+        print(f"Downloaded: {out_path.name} ({len(data)} bytes)")
+        print(f"SHA-256: {digest}")
         return 0
 
     else:
