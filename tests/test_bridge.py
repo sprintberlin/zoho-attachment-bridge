@@ -33,6 +33,7 @@ if str(PROJECT_ROOT) not in sys.path:
 import bridge
 import onboarding
 import zoho_attach
+import zoho_delete
 import zoho_download
 
 
@@ -572,11 +573,79 @@ class TestBooksOperationsAndVerification(unittest.TestCase):
             dc="com",
             access_token="tok",
             organization_id="123",
-            bill_id="b1",
+            bill_id="460000000038001",
             expected_sha256=expected_sha,
         )
         self.assertTrue(verified)
         self.assertIn("Verified", msg)
+
+    @patch("bridge.api_request")
+    def test_get_books_bill(self, mock_api):
+        mock_api.return_value = (200, json.dumps({
+            "code": 0,
+            "bill": {
+                "bill_id": "460000000038001",
+                "documents": [{"document_id": "460000000123001", "file_name": "old.pdf"}],
+            },
+        }).encode("utf-8"))
+
+        res = bridge.get_books_bill(
+            dc="eu", access_token="tok", organization_id="12345", bill_id="460000000038001"
+        )
+        self.assertEqual(res["bill"]["bill_id"], "460000000038001")
+        args, kwargs = mock_api.call_args
+        self.assertIn("/bills/460000000038001?organization_id=12345", args[0])
+        self.assertEqual(kwargs.get("method"), "GET")
+
+    @patch("bridge.api_request")
+    def test_delete_books_bill_document(self, mock_api):
+        mock_api.return_value = (200, json.dumps({
+            "code": 0,
+            "message": "The document has been deleted.",
+        }).encode("utf-8"))
+
+        res = bridge.delete_books_bill_document(
+            dc="eu",
+            access_token="tok",
+            organization_id="12345",
+            bill_id="460000000038001",
+            document_id="460000000123001",
+        )
+        self.assertEqual(res["code"], 0)
+        args, kwargs = mock_api.call_args
+        self.assertIn("/bills/460000000038001/documents/460000000123001?organization_id=12345", args[0])
+        self.assertEqual(kwargs.get("method"), "DELETE")
+
+    @patch("bridge.get_books_bill")
+    def test_verify_books_bill_document_deleted_success(self, mock_get):
+        mock_get.return_value = {"bill": {"bill_id": "460000000038001", "documents": []}}
+        ok, msg = bridge.verify_books_bill_document_deleted(
+            dc="eu",
+            access_token="tok",
+            organization_id="12345",
+            bill_id="460000000038001",
+            document_id="460000000123001",
+        )
+        self.assertTrue(ok)
+        self.assertIn("removed", msg)
+
+    @patch("bridge.get_books_bill")
+    def test_verify_books_bill_document_deleted_still_present(self, mock_get):
+        mock_get.return_value = {
+            "bill": {
+                "bill_id": "460000000038001",
+                "documents": [{"document_id": "460000000123001", "file_name": "old.pdf"}],
+            }
+        }
+        ok, msg = bridge.verify_books_bill_document_deleted(
+            dc="eu",
+            access_token="tok",
+            organization_id="12345",
+            bill_id="460000000038001",
+            document_id="460000000123001",
+        )
+        self.assertFalse(ok)
+        self.assertIn("still listed", msg)
 
     @patch("bridge.api_request")
     def test_upload_books_journal_attachment(self, mock_api):
@@ -2134,6 +2203,145 @@ class TestCliZohoDownload(unittest.TestCase):
             self.assertEqual(leftovers, [])
 
 
+class TestCliZohoDownloadBillAttachment(unittest.TestCase):
+    """CLI coverage for scripts/zoho_download.py --app books --target bill-attachment."""
+
+    def _env(self):
+        return {
+            "client_id": "cid",
+            "client_secret": "csec",
+            "refresh_token": "reftok",
+            "dc": "eu",
+            "books_org_id": "12345",
+            "projects_portal_id": "",
+        }
+
+    def test_missing_target_is_rejected(self):
+        with patch("zoho_download.refresh_access_token") as mock_token:
+            ret = zoho_download.main([
+                "--app", "books",
+                "--id", "460000000038001",
+                "--out", "/tmp/bridge-books-missing-target.pdf",
+            ])
+        self.assertEqual(ret, 1)
+        mock_token.assert_not_called()
+
+    @patch("zoho_download.download_books_bill_attachment", return_value=b"bill bytes")
+    @patch("zoho_download.refresh_access_token", return_value="tok")
+    @patch("zoho_download.load_env")
+    def test_successful_bill_attachment_download(self, mock_env, mock_tok, mock_dl):
+        mock_env.return_value = self._env()
+        with tempfile.TemporaryDirectory() as tmpdir:
+            out = Path(tmpdir) / "bill.pdf"
+            ret = zoho_download.main([
+                "--app", "books",
+                "--target", "bill-attachment",
+                "--id", "460000000038001",
+                "--out", str(out),
+            ])
+            self.assertEqual(ret, 0)
+            self.assertEqual(out.read_bytes(), b"bill bytes")
+            mock_dl.assert_called_once_with(
+                dc="eu", access_token="tok", organization_id="12345", bill_id="460000000038001"
+            )
+
+    @patch("zoho_download.refresh_access_token")
+    def test_missing_organization_id_rejected(self, mock_token):
+        with patch("zoho_download.load_env", return_value={
+            "client_id": "cid", "client_secret": "csec", "refresh_token": "reftok",
+            "dc": "eu", "books_org_id": "", "projects_portal_id": "",
+        }):
+            ret = zoho_download.main([
+                "--app", "books",
+                "--target", "bill-attachment",
+                "--id", "460000000038001",
+                "--out", "/tmp/bridge-books-no-org.pdf",
+            ])
+        self.assertEqual(ret, 1)
+
+    @patch("zoho_download.download_books_bill_attachment", return_value=b"")
+    @patch("zoho_download.refresh_access_token", return_value="tok")
+    @patch("zoho_download.load_env")
+    def test_empty_bill_attachment_is_failure(self, mock_env, mock_tok, mock_dl):
+        mock_env.return_value = self._env()
+        with tempfile.TemporaryDirectory() as tmpdir:
+            out = Path(tmpdir) / "empty-bill.pdf"
+            ret = zoho_download.main([
+                "--app", "books",
+                "--target", "bill-attachment",
+                "--id", "460000000038001",
+                "--out", str(out),
+            ])
+            self.assertEqual(ret, 1)
+            self.assertFalse(out.exists())
+
+
+class TestCliZohoDelete(unittest.TestCase):
+    """CLI coverage for scripts/zoho_delete.py (books bill-document target)."""
+
+    def _env(self):
+        return {
+            "client_id": "cid",
+            "client_secret": "csec",
+            "refresh_token": "reftok",
+            "dc": "eu",
+            "books_org_id": "12345",
+            "projects_portal_id": "",
+        }
+
+    @patch("zoho_delete.verify_books_bill_document_deleted", return_value=(True, "Verified: document d1 removed from bill b1"))
+    @patch("zoho_delete.delete_books_bill_document", return_value={"code": 0})
+    @patch("zoho_delete.refresh_access_token", return_value="tok")
+    @patch("zoho_delete.load_env")
+    def test_successful_delete(self, mock_env, mock_tok, mock_del, mock_verify):
+        mock_env.return_value = self._env()
+        ret = zoho_delete.main([
+            "--app", "books",
+            "--target", "bill-document",
+            "--bill-id", "460000000038001",
+            "--document-id", "460000000123001",
+        ])
+        self.assertEqual(ret, 0)
+        mock_del.assert_called_once_with(
+            dc="eu", access_token="tok", organization_id="12345",
+            bill_id="460000000038001", document_id="460000000123001",
+        )
+        mock_verify.assert_called_once()
+
+    @patch("zoho_delete.verify_books_bill_document_deleted", return_value=(False, "Verification failed: document d1 is still listed on bill b1 after delete"))
+    @patch("zoho_delete.delete_books_bill_document", return_value={"code": 0})
+    @patch("zoho_delete.refresh_access_token", return_value="tok")
+    @patch("zoho_delete.load_env")
+    def test_delete_accepted_but_still_present_is_failure(self, mock_env, mock_tok, mock_del, mock_verify):
+        mock_env.return_value = self._env()
+        ret = zoho_delete.main([
+            "--app", "books",
+            "--target", "bill-document",
+            "--bill-id", "460000000038001",
+            "--document-id", "460000000123001",
+        ])
+        self.assertEqual(ret, 1)
+
+    def test_missing_document_id_is_required_argument(self):
+        with self.assertRaises(SystemExit):
+            zoho_delete.parse_args([
+                "--app", "books",
+                "--target", "bill-document",
+                "--bill-id", "460000000038001",
+            ])
+
+    @patch("zoho_delete.refresh_access_token")
+    def test_invalid_bill_id_rejected_before_auth(self, mock_token):
+        ret = zoho_delete.main([
+            "--app", "books",
+            "--target", "bill-document",
+            "--bill-id", "b1?x=1",
+            "--document-id", "460000000123001",
+        ])
+        self.assertEqual(ret, 1)
+        mock_token.assert_not_called()
+
+
 class TestExpenseReportPdfUrl(unittest.TestCase):
     """Expense API base URL and report PDF URL building."""
 
@@ -2454,15 +2662,19 @@ class TestCliZohoDownloadExpense(unittest.TestCase):
             self.assertEqual(ret, 1)
             self.assertFalse(os.path.exists(out_path))
 
-    @patch("zoho_download.load_env")
-    def test_unsupported_app_target_rejected_by_argparse(self, mock_env):
-        with self.assertRaises(SystemExit):
-            zoho_download.parse_args([
-                "--app", "books",
-                "--target", "report-pdf",
-                "--id", "1",
-                "--out", "x.pdf",
-            ])
+    @patch("zoho_download.refresh_access_token")
+    def test_unsupported_app_target_combination_rejected(self, mock_token):
+        # "report-pdf" and "books" are each individually valid argparse
+        # choices, but books only supports bill-attachment; the invalid
+        # combination is rejected by main()'s own validation, not argparse.
+        ret = zoho_download.main([
+            "--app", "books",
+            "--target", "report-pdf",
+            "--id", "1",
+            "--out", "x.pdf",
+        ])
+        self.assertEqual(ret, 1)
+        mock_token.assert_not_called()
 
     @patch("zoho_download.refresh_access_token", return_value="mock_access_token")
     @patch("zoho_download.load_env")
